@@ -1,0 +1,279 @@
+plugins {
+    id 'org.springframework.boot' version '3.2.5'
+    id 'io.spring.dependency-management' version '1.1.5'
+    id 'java'
+}
+
+group   = 'com.thatsme4now'
+version = '1.0.0' 
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.compilerArgs << '-parameters'
+}
+
+wrapper {
+    gradleVersion = '8.10.2'
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    // Web + Thymeleaf
+    implementation 'org.springframework.boot:spring-boot-starter-web'
+    implementation 'org.springframework.boot:spring-boot-starter-thymeleaf'
+    implementation 'org.apache.commons:commons-csv:1.11.0'
+
+    // Optional password login (see SecurityConfig) — off by default, opt-in via Settings.
+    implementation 'org.springframework.boot:spring-boot-starter-security'
+
+    // JPA + MySQL
+    implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
+        
+    runtimeOnly 'com.h2database:h2'
+    runtimeOnly 'com.mysql:mysql-connector-j'
+
+    // Lombok
+    compileOnly 'org.projectlombok:lombok'
+    annotationProcessor 'org.projectlombok:lombok'
+
+    // Jackson
+    implementation 'com.fasterxml.jackson.core:jackson-databind'
+
+    // BIP32 xpub/ypub/zpub parsing + address derivation for the xpub-scan feature (see
+    // XpubScanService) — pinned to the 0.16.x line deliberately: 0.17.x reorganized large parts of
+    // the public API (NetworkParameters -> Network, classes moved to org.bitcoinj.base) and isn't
+    // needed here, while 0.16.5 has the stable, long-documented API this code is written against.
+    implementation 'org.bitcoinj:bitcoinj-core:0.16.5'
+
+    // Test
+    // Spring Boot 3.2.5 manages JUnit Jupiter 5.10.x (platform 1.10.x) by
+    // default. Newer Eclipse JUnit5 test runners expect junit-platform-engine
+    // >= 1.11 (e.g. org.junit.platform.engine.OutputDirectoryCreator), so pin
+    // a newer JUnit BOM directly to avoid a NoClassDefFoundError when running
+    // tests from Eclipse. testRuntimeOnly on junit-platform-launcher is added
+    // explicitly since Eclipse's runner needs it present on the classpath.
+    testImplementation platform('org.junit:junit-bom:5.11.4')
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
+
+
+// Bundle third-party license notices into the JAR so they ship with the binary
+// (required e.g. by the BSD-3-Clause terms of the vendored D3 libraries).
+tasks.named('processResources') {
+    from(rootProject.file('NOTICE.md')) {
+        into ''
+    }
+}
+
+jar {
+    enabled = false
+}
+
+bootJar {
+    archiveFileName = 'poker-track.jar'
+}
+
+// ── Portable ZIP: JAR + bundled JRE, no installer needed ────────────────────
+// Run with: ./gradlew portableZip
+// Works on any OS where jlink is available (JDK 21 required on build machine)
+tasks.register('jlink', Exec) {
+    dependsOn bootJar
+ 
+    def jlink     = "${System.getProperty('java.home')}/bin/jlink"
+    def outputDir = layout.buildDirectory.dir('jre-minimal').get().asFile.absolutePath
+ 
+    commandLine jlink,
+        '--module-path', "${System.getProperty('java.home')}/jmods",
+        '--add-modules', 'java.base,java.desktop,java.instrument,java.logging,java.management,' +
+                         'java.naming,java.net.http,java.security.jgss,' +
+                         'java.sql,java.xml,jdk.unsupported,jdk.unsupported.desktop',
+        '--output',      outputDir,
+        '--compress',    '2',
+        '--no-header-files',
+        '--no-man-pages'
+ 
+    doFirst {
+        println "Building minimal JRE with jlink..."
+        new File(outputDir).deleteDir()
+    }
+}
+ 
+tasks.register('portableZip', Zip) {
+    dependsOn bootJar, 'jlink'
+ 
+    archiveFileName = 'PokerTrack-portable.zip'
+    destinationDirectory = layout.buildDirectory.dir('dist')
+ 
+    // Bundled minimal JRE
+    from(layout.buildDirectory.dir('jre-minimal')) {
+        into 'jre'
+    }
+ 
+    // Application JAR
+    from(layout.buildDirectory.dir('libs')) {
+        include 'poker-track.jar'
+        into 'app'
+    }
+ 
+    // Windows launcher batch file
+    from(file('src/main/launcher')) {
+        include '*.bat'
+        include '*.sh'
+    }
+ 
+    doLast {
+        println "Portable ZIP: build/dist/Poker-Track-portable.zip"
+    }
+}
+
+
+// ── Portable Windows ZIP mit nativem .exe Launcher ──────────────────────────
+// Voraussetzungen (nur auf Windows Build-Maschine nötig):
+//   - .NET Framework 4.x (csc.exe) – auf jedem modernen Windows vorhanden
+// Ausführen mit: gradlew.bat portableWinZip
+// Output: build/dist/PokerTrack-portable-win.zip
+// ---------------------------------------------------------------------------
+
+def jreVersion      = '21.0.3+9'
+def jreVersionShort = '21.0.3_9'
+def adoptiumUrl     = "https://github.com/adoptium/temurin21-binaries/releases/download/" +
+                      "jdk-${jreVersion}/OpenJDK21U-jre_x64_windows_hotspot_${jreVersionShort}.zip"
+def jreZipFile      = layout.buildDirectory.file("tmp/jre-win.zip").get().asFile
+def jreExtractDir   = layout.buildDirectory.dir("tmp/jre-win").get().asFile
+
+tasks.register('downloadWinJre') {
+    outputs.file jreZipFile
+
+    doLast {
+        if (jreZipFile.exists()) {
+            println "Windows JRE already downloaded: ${jreZipFile}"
+            return
+        }
+        jreZipFile.parentFile.mkdirs()
+        println "Downloading Windows JRE from Adoptium..."
+        new URL(adoptiumUrl).withInputStream { is ->
+            jreZipFile.withOutputStream { os -> os << is }
+        }
+        println "Downloaded: ${jreZipFile} (${jreZipFile.length() / 1024 / 1024} MB)"
+    }
+}
+
+tasks.register('extractWinJre') {
+    dependsOn 'downloadWinJre'
+    inputs.file  jreZipFile
+    outputs.dir  jreExtractDir
+
+    doLast {
+        if (jreExtractDir.exists()) jreExtractDir.deleteDir()
+        jreExtractDir.mkdirs()
+        println "Extracting Windows JRE..."
+        copy {
+            from zipTree(jreZipFile)
+            into jreExtractDir
+        }
+    }
+}
+
+tasks.register('compileLauncher', Exec) {
+    // csc.exe ist Teil von .NET Framework 4.x – auf jedem Windows vorhanden
+    def csc     = "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe"
+    def srcFile = file('src/main/launcher/Launcher.cs').absolutePath
+    def outDir  = layout.buildDirectory.dir('launcher').get().asFile
+    def outFile = new File(outDir, 'PokerTrack.exe')
+
+    doFirst {
+        outDir.mkdirs()
+        println "Compiling launcher EXE..."
+    }
+
+    commandLine csc,
+        '/nologo',
+        '/optimize',
+        '/target:winexe',
+        '/reference:System.Windows.Forms.dll',
+        "/out:${outFile.absolutePath}",
+        srcFile
+}
+
+tasks.register('portableWinZip', Zip) {
+    dependsOn bootJar, 'extractWinJre', 'compileLauncher'
+
+    archiveFileName      = 'PokerTrack-portable-win.zip'
+    destinationDirectory = layout.buildDirectory.dir('dist')
+
+    // Bundled JRE – Adoptium Top-Level-Ordner auf 'jre' umbenennen
+    from(jreExtractDir) {
+        eachFile { details ->
+            def parts = details.relativePath.segments
+            if (parts.length > 0) {
+                details.relativePath = new RelativePath(
+                    !details.directory,
+                    ['jre'] + parts.drop(1) as String[]
+                )
+            }
+        }
+        includeEmptyDirs = false
+        into '.'
+    }
+
+    // Application JAR
+    from(layout.buildDirectory.dir('libs')) {
+        include 'depot.jar'
+        into 'app'
+    }
+
+    // Nativer EXE Launcher
+    from(layout.buildDirectory.dir('launcher')) {
+        include 'PokerTrack.exe'
+        into '.'
+    }
+
+    doLast {
+        println "Windows portable ZIP: build/dist/PokerTrack-portable-win.zip"
+    }
+}
+ 
+// ── jpackage EXE (Windows only, requires WiX 3.x) ───────────────────────────
+tasks.register('jpackageWin', Exec) {
+    dependsOn bootJar
+ 
+    def jpackage  = "${System.getProperty('java.home')}/bin/jpackage"
+    def outputDir = layout.buildDirectory.dir('jpackage').get().asFile.absolutePath
+    def iconPath  = file('src/main/resources/static/favicon.ico').absolutePath
+ 
+    commandLine jpackage,
+        '--type',            'exe',
+        '--name',            'PokerTrack',
+        '--app-version',     '1.0.0',
+        '--description',     'Bitcoin Portfolio Tracker',
+        '--vendor',          'poker-track',
+        '--input',    		 file('build/libs').absolutePath,
+		'--main-jar', 		 'poker-track.jar',
+        '--main-class',      'de.depot.DepotApplication',
+        '--dest',            outputDir,
+        '--icon',            iconPath,
+        '--win-shortcut',
+        '--win-dir-chooser',
+        '--win-per-user-install',
+        '--java-options',    '-Xmx256m',
+        '--java-options',    '-Dfile.encoding=UTF-8',
+        '--java-options',    '-Ddepot.db=h2file'
+ 
+    doFirst {
+        new File(outputDir).mkdirs()
+        println "Building Windows EXE with jpackage..."
+    }
+}
